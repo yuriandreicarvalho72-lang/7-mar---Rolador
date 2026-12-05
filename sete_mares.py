@@ -3,11 +3,59 @@ from dataclasses import dataclass, replace
 from random import randint
 import re
 
-import numpy as np
-from scipy.optimize import Bounds, LinearConstraint, milp
-from scipy.sparse import csr_matrix, eye, hstack, kron, vstack
+import highspy
 
 _PISCINA = re.compile(r"([0-9]{0,3})d10\s*(!\s*\?|\?\s*!|[!?])?(?:\s*\(\s*([0-9]+)\s*\))?", re.IGNORECASE)
+
+
+_INF = highspy.kHighsInf
+
+
+def resolver_inteiros(custos, superiores, entradas, linhas_min, linhas_max, limite_tempo=None):
+    """Resolve um problema de programação inteira com o HiGHS.
+
+    Usa o highspy direto em vez do scipy: é o mesmo solver, mas sem os
+    cerca de 40 MB que o scipy ocupa ao ser importado. `entradas` lista
+    (linha, coluna, coeficiente) da matriz de restrições.
+    Devolve (ótimo, valores), com valores None se não houver solução.
+    """
+    colunas = [[] for _ in custos]
+    for linha, coluna, valor in entradas:
+        colunas[coluna].append((linha, valor))
+    inicio, indices, valores = [0], [], []
+    for coluna in colunas:
+        for linha, valor in sorted(coluna):
+            indices.append(linha)
+            valores.append(float(valor))
+        inicio.append(len(indices))
+
+    modelo = highspy.HighsLp()
+    modelo.num_col_ = len(custos)
+    modelo.num_row_ = len(linhas_min)
+    modelo.col_cost_ = [float(c) for c in custos]
+    modelo.col_lower_ = [0.0] * len(custos)
+    modelo.col_upper_ = [float(u) for u in superiores]
+    modelo.row_lower_ = [float(v) for v in linhas_min]
+    modelo.row_upper_ = [float(v) for v in linhas_max]
+    modelo.a_matrix_.format_ = highspy.MatrixFormat.kColwise
+    modelo.a_matrix_.start_ = inicio
+    modelo.a_matrix_.index_ = indices
+    modelo.a_matrix_.value_ = valores
+    modelo.integrality_ = [highspy.HighsVarType.kInteger] * len(custos)
+
+    solver = highspy.Highs()
+    solver.setOptionValue("output_flag", False)
+    solver.setOptionValue("mip_rel_gap", 0.0)
+    if limite_tempo is not None:
+        solver.setOptionValue("time_limit", float(limite_tempo))
+    solver.passModel(modelo)
+    solver.run()
+    estado = solver.getModelStatus()
+    otimo = estado == highspy.HighsModelStatus.kOptimal
+    viavel = solver.getInfo().primal_solution_status == 2
+    if not otimo and estado != highspy.HighsModelStatus.kTimeLimit:
+        raise RuntimeError("Não foi possível otimizar as apostas.")
+    return otimo, list(solver.getSolution().col_value) if viavel else None
 
 
 def agrupar_apostas(
@@ -51,18 +99,20 @@ def agrupar_apostas(
         tamanho * peso_dado + pontos - apostas * peso_aposta
         for tamanho, pontos, apostas in pesos
     ]
-    resultado = milp(
-        objetivo,
-        integrality=np.ones(len(padroes)),
-        bounds=Bounds(0, np.inf),
-        constraints=LinearConstraint(np.array(custos).T, 0, [disponiveis[v] for v in valores]),
-        options={"mip_rel_gap": 0.0},
+    entradas = [
+        (linha, coluna, uso)
+        for coluna, linha_de_uso in enumerate(custos)
+        for linha, uso in enumerate(linha_de_uso) if uso
+    ]
+    otimo, quantidades = resolver_inteiros(
+        objetivo, [_INF] * len(padroes), entradas,
+        [0] * len(valores), [disponiveis[v] for v in valores],
     )
-    if not resultado.success:
+    if not otimo:
         raise RuntimeError("Não foi possível otimizar as apostas.")
 
     grupos = []
-    for (grupo, apostas), vezes in zip(padroes, resultado.x):
+    for (grupo, apostas), vezes in zip(padroes, quantidades):
         for _ in range(round(vezes)):
             grupos.append((grupo, apostas))
             disponiveis.subtract(grupo)
@@ -81,36 +131,38 @@ def agrupar_dificuldade_alta(
     # um indicador binário de que o grupo atingiu a dificuldade.
     vagas = pontos // dificuldade
     tipos = len(valores)
-    identidade = eye(vagas, format="csr")
-    zeros = csr_matrix((tipos, vagas))
-    estoque = hstack((kron(np.ones((1, vagas)), eye(tipos)), zeros))
-    limiares = hstack((kron(identidade, np.array([valores])), -dificuldade * identidade))
-    ordem = hstack((csr_matrix((vagas - 1, vagas * tipos)), identidade[:-1] - identidade[1:]))
-    matriz = vstack((estoque, limiares, ordem), format="csr")
+    ativo = lambda grupo: vagas * tipos + grupo
+    entradas = []
+    for grupo in range(vagas):
+        for tipo, valor in enumerate(valores):
+            coluna = grupo * tipos + tipo
+            entradas.append((tipo, coluna, 1))
+            entradas.append((tipos + grupo, coluna, valor))
+        entradas.append((tipos + grupo, ativo(grupo), -dificuldade))
+        if grupo < vagas - 1:
+            # Os grupos ativos ficam primeiro, para cortar soluções simétricas.
+            entradas.append((tipos + vagas + grupo, ativo(grupo), 1))
+            entradas.append((tipos + vagas + grupo, ativo(grupo + 1), -1))
 
     peso_dado = pontos + 1
     peso_grupo = (sum(quantidades) + 1) * peso_dado
-    resultado = milp(
-        np.r_[np.tile(np.array(valores) + peso_dado, vagas), np.full(vagas, -peso_grupo)],
-        integrality=np.ones(vagas * (tipos + 1)),
-        bounds=Bounds(0, np.r_[np.tile(quantidades, vagas), np.ones(vagas)]),
-        constraints=LinearConstraint(
-            matriz, np.zeros(tipos + 2 * vagas - 1),
-            np.r_[quantidades, np.full(2 * vagas - 1, np.inf)],
-        ),
-        options={"mip_rel_gap": 0.0, "time_limit": 3.0},
+    otimo, solucao = resolver_inteiros(
+        [valor + peso_dado for _ in range(vagas) for valor in valores] + [-peso_grupo] * vagas,
+        quantidades * vagas + [1] * vagas,
+        entradas,
+        [0] * tipos + [0] * (2 * vagas - 1),
+        quantidades + [_INF] * (2 * vagas - 1),
+        limite_tempo=3.0,
     )
-    if resultado.status not in (0, 1):
-        raise RuntimeError("Não foi possível otimizar as apostas.")
 
     grupos = []
-    if resultado.x is not None:
-        contagens = resultado.x[:vagas * tipos].reshape(vagas, tipos)
-        for ativo, contagem in zip(resultado.x[-vagas:], contagens):
-            if ativo > 0.5:
+    if solucao is not None:
+        for grupo in range(vagas):
+            if solucao[ativo(grupo)] > 0.5:
+                contagem = solucao[grupo * tipos:(grupo + 1) * tipos]
                 grupos.append(tuple(v for v, n in zip(valores, contagem) for _ in range(round(n))))
 
-    if not resultado.success:
+    if not otimo:
         # Se o solver parar cedo, conserva a melhor divisão válida disponível.
         alternativa = []
         grupo = []
@@ -130,7 +182,7 @@ def agrupar_dificuldade_alta(
     return (
         [(grupo, apostas_por_grupo) for grupo in sorted(grupos, reverse=True)],
         sorted(sobras.elements(), reverse=True),
-        resultado.success,
+        otimo,
     )
 
 
