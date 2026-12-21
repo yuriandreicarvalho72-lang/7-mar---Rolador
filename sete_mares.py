@@ -201,17 +201,20 @@ class RolagemSeteMares:
         sufixo = ("!" if self.explosiva else "") + ("?" if self.especializacao else "")
         if self.dificuldade != 10:
             sufixo += f" ({self.dificuldade})"
-        dados = ", ".join(map(exibir_d10, sorted(self.dados, reverse=True)))
+        # Os dados extras das explosões entram na mesma lista da rolagem.
+        dados = ", ".join(map(exibir_d10, sorted(todos, reverse=True)))
+        explosoes = ""
+        if self.extras:
+            quantidade = len(self.extras)
+            explosoes = f" (+{quantidade} {'dado extra' if quantidade == 1 else 'dados extras'})"
         partes = [
-            f"`\u00a0\u00a0{sum(todos)}\u00a0\u00a0` ← [{dados}] {len(self.dados)}d10{sufixo}",
+            f"`\u00a0\u00a0{sum(todos)}\u00a0\u00a0` ← [{dados}] {len(self.dados)}d10{sufixo}{explosoes}",
             f"**Apostas:** {total}",
         ]
         if self.troca is not None:
             partes[-1] += f" | **Rerrolagens:** {self.rerrolagens}"
             anterior, novo = self.troca
             partes.append(f"**Dado rerrolado:** {exibir_d10(anterior)} → {exibir_d10(novo)}")
-        if self.extras:
-            partes.append(f"**Dados extras (!):** {', '.join(map(exibir_d10, sorted(self.extras, reverse=True)))}")
         if self.especializacao and self.dificuldade >= 15:
             regra = f"{self.dificuldade} ou mais = 2 apostas (×2) com especialização."
         else:
